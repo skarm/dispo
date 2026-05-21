@@ -106,6 +106,37 @@ func TestContentDisposition_TypeNormalization(t *testing.T) {
 	}
 }
 
+func TestNormalizeDispositionType(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "inline lowercase", in: "inline", want: "inline"},
+		{name: "inline mixed case", in: "InLiNe", want: "inline"},
+		{name: "inline with surrounding HTTP whitespace", in: " \tinline\r\n", want: "inline"},
+		{name: "attachment lowercase", in: "attachment", want: "attachment"},
+		{name: "attachment mixed case", in: "AtTaChMeNt", want: "attachment"},
+		{name: "extension token lowercased", in: "X-Download", want: "x-download"},
+		{name: "token with allowed punctuation", in: "foo_bar.baz+qux", want: "foo_bar.baz+qux"},
+		{name: "empty fallback", in: "", want: "attachment"},
+		{name: "whitespace only fallback", in: " \t\r\n", want: "attachment"},
+		{name: "space inside invalid", in: "bad token", want: "attachment"},
+		{name: "separator invalid", in: "bad/token", want: "attachment"},
+		{name: "unicode invalid", in: "вложение", want: "attachment"},
+		{name: "control invalid", in: "bad\x00token", want: "attachment"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := dispo.NormalizeDispositionType(tt.in)
+			if got != tt.want {
+				t.Fatalf("NormalizeDispositionType(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestContentDisposition_Wrappers(t *testing.T) {
 	name := "my report.txt"
 	wantAttachment := `attachment; filename="my report.txt"`

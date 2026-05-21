@@ -72,7 +72,7 @@ var quotedPairEscapeTable = [256]uint8{'"': 1, '\\': 1}
 //   - Spaces in filename* are encoded as %20.
 //   - The function does not enforce filename length limits.
 func ContentDisposition(dispositionType, name string) string {
-	return contentDisposition(normalizeDispositionType(dispositionType), name)
+	return contentDisposition(NormalizeDispositionType(dispositionType), name)
 }
 
 // Attachment is a shorthand for ContentDisposition("attachment", name).
@@ -257,7 +257,12 @@ func trySimpleASCIIContentDisposition(dispoType, name string) (string, bool) {
 	return dispoType + filenamePrefix + name + filenameSuffix, true
 }
 
-func normalizeDispositionType(v string) string {
+// NormalizeDispositionType normalizes a Content-Disposition disposition type.
+//
+// Surrounding HTTP whitespace is trimmed, "inline" and "attachment" are
+// canonicalized to lowercase, valid extension tokens are lowercased, and empty
+// or invalid values fall back to "attachment".
+func NormalizeDispositionType(v string) string {
 	v = textproto.TrimString(v)
 	if !isHTTPToken(v) {
 		return attachment
