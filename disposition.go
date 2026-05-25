@@ -62,9 +62,9 @@ var quotedPairEscapeTable = [256]uint8{'"': 1, '\\': 1}
 //
 // Non-ASCII handling:
 //   - Non-ASCII runes are replaced with '_' in the ASCII filename.
-//   - The exact sanitized filename is emitted via filename* using RFC 5987
-//     ext-value syntax with UTF-8, an empty language tag, and percent-encoded
-//     UTF-8 bytes.
+//   - The sanitized filename is emitted via filename* using RFC 5987 ext-value
+//     syntax with UTF-8, an empty language tag, and percent-encoded UTF-8 bytes.
+//   - Path separators are rewritten to '_' in both filename and filename*.
 //
 // Notes:
 //   - filename* is included when the ASCII fallback cannot represent the
@@ -154,6 +154,11 @@ func contentDisposition(dispoType, name string) string {
 				}
 
 				asciiBuf = append(asciiBuf, '_')
+				if b == '/' || b == '\\' {
+					encodedBuf = append(encodedBuf, '_')
+					continue
+				}
+
 				encodedBuf = appendRFC5987EncodedByte(encodedBuf, b)
 				continue
 			}
@@ -366,6 +371,9 @@ func appendRFC5987EncodedASCII(buf []byte, s string) []byte {
 
 		pendingSpaces = 0
 		written = true
+		if b == '/' || b == '\\' {
+			b = '_'
+		}
 		buf = appendRFC5987EncodedByte(buf, b)
 	}
 

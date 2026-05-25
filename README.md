@@ -13,7 +13,7 @@ Behavior notes:
 - ASCII `filename` preserves most printable ASCII characters as-is, except for
   RFC-sensitive fallback rewrites of `/`, `\`, and `%HH` sequences
 - non-ASCII runes become `_` in `filename`, while `filename*` carries the exact
-  sanitized filename in UTF-8
+  sanitized filename in UTF-8, with `/` and `\` rewritten to `_`
 - invalid UTF-8 byte sequences become `_` in `filename` and U+FFFD in `filename*`
 - `filename*` is also emitted when the ASCII fallback had to be rewritten
 - disposition types are trimmed; `inline` and `attachment` are normalized to
@@ -29,3 +29,20 @@ Behavior notes:
 
 * `Inline(name string) string`
   Shortcut for `inline`.
+
+## Browser demo
+
+Run a local demo page with several `Content-Disposition` variants. It chooses
+a free local port and opens the browser automatically:
+
+```bash
+go run ./cmd/dispo-lab
+```
+
+Use `-addr` to choose a fixed port, or `-open=false` to skip opening the
+browser:
+
+```bash
+go run ./cmd/dispo-lab -addr 127.0.0.1:8090
+go run ./cmd/dispo-lab -open=false
+```
