@@ -1,12 +1,12 @@
 // Package dispo provides helpers to build RFC-compliant Content-Disposition
 // header values (RFC 6266) with support for internationalized filenames
-// using RFC 5987 encoding.
+// using RFC 8187 encoding.
 //
 // The implementation focuses on:
 //   - security (removal of control characters, CRLF injection prevention)
 //   - interoperability (ASCII fallback + filename*)
 //   - performance (minimal allocations)
-//   - strict adherence to RFC 6266 and RFC 5987 where applicable
+//   - strict adherence to RFC 6266 and RFC 8187 where applicable
 package dispo
 
 import (
@@ -33,7 +33,6 @@ const (
 var rfc5987AttrCharTable = buildRFC5987AttrCharTable()
 var httpTokenCharTable = buildHTTPTokenCharTable()
 var asciiSpaceTable = [256]uint8{'\t': 1, '\n': 1, '\v': 1, '\f': 1, '\r': 1, ' ': 1}
-var quotedPairEscapeTable = [256]uint8{'"': 1, '\\': 1}
 
 // ContentDisposition builds a Content-Disposition header value using the
 // provided disposition type and filename.
@@ -44,7 +43,7 @@ var quotedPairEscapeTable = [256]uint8{'"': 1, '\\': 1}
 //   - any other valid HTTP token is returned in lowercase
 //   - invalid or empty values fall back to "attachment"
 //
-// The filename is sanitized and encoded according to RFC 6266 and RFC 5987.
+// The filename is sanitized and encoded according to RFC 6266 and RFC 8187.
 //
 // Behavior details:
 //   - Control characters are removed.
@@ -56,13 +55,13 @@ var quotedPairEscapeTable = [256]uint8{'"': 1, '\\': 1}
 // ASCII handling (filename parameter):
 //   - Always emitted when filename is non-empty.
 //   - Encoded as quoted-string.
-//   - The fallback avoids `\`, `/`, and `%HH` sequences per RFC 6266 guidance.
-//   - `"` is escaped with backslash in the quoted-string form.
+//   - The fallback avoids `\`, `/`, `"`, and `%HH` sequences per RFC 6266 guidance.
+//   - Double quotes become '_' in filename and are preserved as %22 in filename*.
 //   - Other printable ASCII characters are preserved as-is.
 //
 // Non-ASCII handling:
 //   - Non-ASCII runes are replaced with '_' in the ASCII filename.
-//   - The sanitized filename is emitted via filename* using RFC 5987 ext-value
+//   - The sanitized filename is emitted via filename* using RFC 8187 ext-value
 //     syntax with UTF-8, an empty language tag, and percent-encoded UTF-8 bytes.
 //   - Path separators are rewritten to '_' in both filename and filename*.
 //
@@ -98,20 +97,28 @@ func contentDisposition(dispoType, name string) string {
 		return out
 	}
 
+	trimmed := strings.TrimFunc(name, isFilenamePadding)
+	if len(trimmed) != len(name) {
+		name = trimmed
+		if name == "" {
+			return dispoType
+		}
+
+		if out, ok := trySimpleASCIIContentDisposition(dispoType, name); ok {
+			return out
+		}
+	}
+
 	var (
-		out strings.Builder
 		// Tuned scratch capacities keep the common slow path on stack-backed slices
 		// and avoid extra heap work for short and medium filenames.
 		asciiScratch   [asciiScratchSize]byte
 		encodedScratch [encodedScratchSize]byte
 	)
 
-	out.Grow(len(dispoType) + len(filenamePrefix) + len(name) + len(filenameSuffix) + len(filenameStarPrefix))
-	out.WriteString(dispoType)
-
 	asciiBuf := asciiScratch[:0]
-	if len(name)*2 > cap(asciiBuf) {
-		asciiBuf = make([]byte, 0, len(name)*2)
+	if len(name) > cap(asciiBuf) {
+		asciiBuf = make([]byte, 0, len(name))
 	}
 
 	encodedBuf := encodedScratch[:0]
@@ -145,11 +152,11 @@ func contentDisposition(dispoType, name string) string {
 
 			if isASCIIFallbackUnsafeByte(name, idx, b) {
 				if !hasFilenameStar {
-					out.Grow(len(filenameStarPrefix) + len(name)*3)
 					if len(name)*3 > cap(encodedBuf) {
 						encodedBuf = make([]byte, 0, len(name)*3)
 					}
-					encodedBuf = appendRFC5987EncodedASCII(encodedBuf, name[:idx])
+
+					encodedBuf = appendRFC5987EncodedFallback(encodedBuf, asciiBuf)
 					hasFilenameStar = true
 				}
 
@@ -163,7 +170,7 @@ func contentDisposition(dispoType, name string) string {
 				continue
 			}
 
-			asciiBuf = appendQuotedStringByte(asciiBuf, b)
+			asciiBuf = append(asciiBuf, b)
 
 			if hasFilenameStar {
 				encodedBuf = appendRFC5987EncodedByte(encodedBuf, b)
@@ -187,15 +194,12 @@ func contentDisposition(dispoType, name string) string {
 		}
 
 		if !hasFilenameStar {
-			out.Grow(len(filenameStarPrefix) + len(name)*3)
+			asciiBuf = appendPendingASCIISpaces(asciiBuf, pendingSpaces)
 			if len(name)*3 > cap(encodedBuf) {
 				encodedBuf = make([]byte, 0, len(name)*3)
 			}
-			encodedBuf = appendRFC5987EncodedASCII(encodedBuf, name[:i-size])
-			for range pendingSpaces {
-				encodedBuf = appendRFC5987EncodedByte(encodedBuf, ' ')
-			}
-			asciiBuf = appendPendingASCIISpaces(asciiBuf, pendingSpaces)
+
+			encodedBuf = appendRFC5987EncodedFallback(encodedBuf, asciiBuf)
 			hasFilenameStar = true
 		} else {
 			asciiBuf, encodedBuf = appendPendingSpacesToBoth(asciiBuf, encodedBuf, pendingSpaces)
@@ -211,15 +215,34 @@ func contentDisposition(dispoType, name string) string {
 		return dispoType
 	}
 
-	if !hasFilenameStar && rewriteRFC6266PercentHazards(asciiBuf) {
-		out.Grow(len(filenameStarPrefix) + len(name)*3)
-		if len(name)*3 > cap(encodedBuf) {
-			encodedBuf = make([]byte, 0, len(name)*3)
+	// Removing controls can create %HH sequences that were not contiguous in
+	// the input. Check the final fallback even when filename* is already present.
+	for i := 0; i+2 < len(asciiBuf); i++ {
+		if asciiBuf[i] != '%' || !isHex(asciiBuf[i+1]) || !isHex(asciiBuf[i+2]) {
+			continue
 		}
-		encodedBuf = appendRFC5987EncodedASCII(encodedBuf, name)
-		hasFilenameStar = true
+
+		if !hasFilenameStar {
+			if len(name)*3 > cap(encodedBuf) {
+				encodedBuf = make([]byte, 0, len(name)*3)
+			}
+
+			encodedBuf = appendRFC5987EncodedFallback(encodedBuf, asciiBuf)
+			hasFilenameStar = true
+		}
+
+		asciiBuf[i] = '_'
 	}
 
+	// Allocate the result once, after both parameter lengths are known.
+	length := len(dispoType) + len(filenamePrefix) + len(asciiBuf) + len(filenameSuffix)
+	if hasFilenameStar {
+		length += len(filenameStarPrefix) + len(encodedBuf)
+	}
+
+	var out strings.Builder
+	out.Grow(length)
+	out.WriteString(dispoType)
 	out.WriteString(filenamePrefix)
 	out.Write(asciiBuf)
 	out.WriteString(filenameSuffix)
@@ -268,6 +291,14 @@ func trySimpleASCIIContentDisposition(dispoType, name string) (string, bool) {
 // canonicalized to lowercase, valid extension tokens are lowercased, and empty
 // or invalid values fall back to "attachment".
 func NormalizeDispositionType(v string) string {
+	switch v {
+	case attachment:
+		return attachment
+	case inline:
+		return inline
+	}
+
+	originalLen := len(v)
 	v = textproto.TrimString(v)
 	if !isHTTPToken(v) {
 		return attachment
@@ -279,12 +310,25 @@ func NormalizeDispositionType(v string) string {
 	case strings.EqualFold(v, attachment):
 		return attachment
 	default:
-		return strings.ToLower(v)
+		normalized := strings.ToLower(v)
+		if originalLen-len(v) > len(v) && normalized == v {
+			// Detach a small token when discarded padding dominates its storage.
+			return strings.Clone(normalized)
+		}
+		return normalized
 	}
 }
 
 func isASCIIControl(b byte) bool {
 	return b < 0x20 || b == 0x7f
+}
+
+func isFilenamePadding(r rune) bool {
+	if r < utf8.RuneSelf {
+		return r <= ' ' || r == 0x7f
+	}
+
+	return unicode.IsControl(r) || unicode.IsSpace(r)
 }
 
 func isHex(b byte) bool {
@@ -320,60 +364,17 @@ func appendPendingSpacesToBoth(asciiBuf, encodedBuf []byte, pendingSpaces int) (
 	return asciiBuf, encodedBuf
 }
 
-func appendQuotedStringByte(asciiBuf []byte, b byte) []byte {
-	if quotedPairEscapeTable[b] != 0 {
-		return append(asciiBuf, '\\', b)
-	}
-	return append(asciiBuf, b)
-}
-
 func isASCIIFallbackUnsafeByte(name string, i int, b byte) bool {
-	if b == '/' || b == '\\' {
+	if b == '"' || b == '/' || b == '\\' {
 		return true
 	}
 	return b == '%' && i+2 < len(name) && isHex(name[i+1]) && isHex(name[i+2])
 }
 
-func rewriteRFC6266PercentHazards(asciiBuf []byte) bool {
-	replaced := false
-
-	for i := 0; i+2 < len(asciiBuf); i++ {
-		if asciiBuf[i] == '%' && isHex(asciiBuf[i+1]) && isHex(asciiBuf[i+2]) {
-			asciiBuf[i] = '_'
-			replaced = true
-		}
-	}
-
-	return replaced
-}
-
-func appendRFC5987EncodedASCII(buf []byte, s string) []byte {
-	written := false
-	pendingSpaces := 0
-
-	for i := 0; i < len(s); i++ {
-		b := s[i]
-
-		if isASCIIControl(b) {
-			continue
-		}
-
-		if asciiSpaceTable[b] != 0 {
-			if written {
-				pendingSpaces++
-			}
-			continue
-		}
-
-		for range pendingSpaces {
-			buf = appendRFC5987EncodedByte(buf, ' ')
-		}
-
-		pendingSpaces = 0
-		written = true
-		if b == '/' || b == '\\' {
-			b = '_'
-		}
+// Before filename* is needed, the fallback contains the sanitized ASCII
+// prefix without quoted-pair escaping.
+func appendRFC5987EncodedFallback(buf, fallback []byte) []byte {
+	for _, b := range fallback {
 		buf = appendRFC5987EncodedByte(buf, b)
 	}
 
@@ -384,7 +385,7 @@ func appendRFC5987EncodedRune(encodedBuf []byte, r rune) []byte {
 	var runeBuf [utf8.UTFMax]byte
 
 	n := utf8.EncodeRune(runeBuf[:], r)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		encodedBuf = appendRFC5987EncodedByte(encodedBuf, runeBuf[i])
 	}
 
@@ -410,7 +411,7 @@ func buildRFC5987AttrCharTable() [256]bool {
 	for b := byte('0'); b <= byte('9'); b++ {
 		table[b] = true
 	}
-	for i := 0; i < len("!#$&+-.^_`|~"); i++ {
+	for i := range len("!#$&+-.^_`|~") {
 		table["!#$&+-.^_`|~"[i]] = true
 	}
 
@@ -424,7 +425,7 @@ func buildHTTPTokenCharTable() [256]bool {
 		table[b] = true
 	}
 
-	for i := 0; i < len(httpTokenSeparators); i++ {
+	for i := range len(httpTokenSeparators) {
 		table[httpTokenSeparators[i]] = false
 	}
 

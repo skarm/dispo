@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"flag"
 	"fmt"
 	"html/template"
@@ -24,7 +25,7 @@ type dispositionCase struct {
 }
 
 type app struct {
-	cases []dispositionCase
+	index []byte
 	byID  map[string]dispositionCase
 }
 
@@ -77,17 +78,38 @@ func openBrowser(url string) error {
 		cmd = exec.Command("xdg-open", url)
 	}
 
-	return cmd.Start()
+	return startBrowser(cmd)
+}
+
+func startBrowser(cmd *exec.Cmd) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	go func() {
+		if err := cmd.Wait(); err != nil {
+			log.Printf("browser process: %v", err)
+		}
+	}()
+
+	return nil
 }
 
 func newApp(cases []dispositionCase) *app {
+	// Case data is fixed for the lifetime of the demo. Keep the escaped page
+	// alongside the lookup map instead of rendering it on every request.
+	var index bytes.Buffer
+	if err := pageTemplate.Execute(&index, cases); err != nil {
+		panic(fmt.Sprintf("render index: %v", err))
+	}
+
 	byID := make(map[string]dispositionCase, len(cases))
 	for _, c := range cases {
 		byID[c.ID] = c
 	}
 
 	return &app{
-		cases: cases,
+		index: index.Bytes(),
 		byID:  byID,
 	}
 }
@@ -163,8 +185,8 @@ func defaultCases() []dispositionCase {
 
 func (a *app) handleIndex(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := pageTemplate.Execute(w, a.cases); err != nil {
-		log.Printf("render index: %v", err)
+	if _, err := w.Write(a.index); err != nil {
+		log.Printf("write index: %v", err)
 	}
 }
 

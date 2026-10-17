@@ -2,6 +2,8 @@ package dispo_test
 
 import (
 	"mime"
+	"net/textproto"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode"
@@ -20,11 +22,11 @@ var filenameControlReplacer = strings.NewReplacer(
 	"\x06", "",
 	"\x07", "",
 	"\x08", "",
-	"\x09", " ",
-	"\x0a", " ",
-	"\x0b", " ",
-	"\x0c", " ",
-	"\x0d", " ",
+	"\x09", "",
+	"\x0a", "",
+	"\x0b", "",
+	"\x0c", "",
+	"\x0d", "",
 	"\x0e", "",
 	"\x0f", "",
 	"\x10", "",
@@ -110,12 +112,13 @@ func contentDispositionStdlib(dispositionType, name string) string {
 		return dispoType
 	}
 
-	asciiName, hasNonASCII := asciiFilenameFallbackStdlib(sanitized)
+	asciiName, needsStar := asciiFilenameFallbackStdlib(sanitized)
+	needsStar = needsStar || strings.ContainsAny(name, `/\`)
 	main := mime.FormatMediaType(dispoType, map[string]string{"filename": asciiName})
 	if main == "" {
 		return dispoType
 	}
-	if !hasNonASCII {
+	if !needsStar {
 		return main
 	}
 
@@ -136,12 +139,13 @@ func contentDispositionReplace(dispositionType, name string) string {
 		return dispoType
 	}
 
-	asciiName, hasNonASCII := asciiFilenameFallbackReplace(sanitized)
+	asciiName, needsStar := asciiFilenameFallbackReplace(sanitized)
+	needsStar = needsStar || strings.ContainsAny(name, `/\`)
 	main := mime.FormatMediaType(dispoType, map[string]string{"filename": asciiName})
 	if main == "" {
 		return dispoType
 	}
-	if !hasNonASCII {
+	if !needsStar {
 		return main
 	}
 
@@ -154,10 +158,11 @@ func contentDispositionReplace(dispositionType, name string) string {
 }
 
 func normalizeDispositionTypeStdlib(v string) string {
-	if strings.EqualFold(v, "inline") {
-		return "inline"
+	v = textproto.TrimString(v)
+	if !isHTTPDispositionToken(v) {
+		return "attachment"
 	}
-	return "attachment"
+	return strings.ToLower(v)
 }
 
 func sanitizeFilenameReplace(name string) string {
@@ -165,9 +170,15 @@ func sanitizeFilenameReplace(name string) string {
 		return ""
 	}
 
-	s := filenameControlReplacer.Replace(name)
-	s = strings.Map(func(r rune) rune {
+	// Decode invalid UTF-8 before deleting ASCII controls, which could otherwise
+	// join invalid byte fragments into a different, valid Unicode character.
+	s := strings.Map(func(r rune) rune {
 		switch {
+		case r < utf8.RuneSelf:
+			if r == '/' || r == '\\' {
+				return '_'
+			}
+			return r
 		case unicode.IsControl(r):
 			return -1
 		case unicode.IsSpace(r):
@@ -175,12 +186,13 @@ func sanitizeFilenameReplace(name string) string {
 		default:
 			return r
 		}
-	}, s)
+	}, name)
+	s = filenameControlReplacer.Replace(s)
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return ""
 	}
-	return strings.Join(strings.Fields(s), " ")
+	return s
 }
 
 func sanitizeFilenameStdlib(name string) string {
@@ -213,6 +225,9 @@ func sanitizeFilenameStdlib(name string) string {
 		}
 		pendingSpaces = 0
 		hasContent = true
+		if r == '/' || r == '\\' {
+			r = '_'
+		}
 		out.WriteRune(r)
 	}
 
@@ -227,45 +242,48 @@ func asciiFilenameFallbackStdlib(name string) (string, bool) {
 	var out strings.Builder
 	out.Grow(len(name))
 
-	hasNonASCII := false
+	needsStar := false
 	for i := 0; i < len(name); {
+		idx := i
 		r, size := utf8.DecodeRuneInString(name[i:])
 		i += size
 
 		if r < utf8.RuneSelf {
-			if r == '"' || r == '\\' {
-				out.WriteByte('\\')
+			if r == '"' || (r == '%' && idx+2 < len(name) && isHex(name[idx+1]) && isHex(name[idx+2])) {
+				r = '_'
+				needsStar = true
 			}
 			out.WriteByte(byte(r))
 			continue
 		}
 
-		hasNonASCII = true
+		needsStar = true
 		out.WriteByte('_')
 	}
 
-	return out.String(), hasNonASCII
+	return out.String(), needsStar
 }
 
 func asciiFilenameFallbackReplace(name string) (string, bool) {
-	hasNonASCII := false
+	needsStar := false
 	var out strings.Builder
 	out.Grow(len(name) * 2)
 
-	for _, r := range name {
+	for i, r := range name {
 		if r < utf8.RuneSelf {
-			if r == '"' || r == '\\' {
-				out.WriteByte('\\')
+			if r == '"' || (r == '%' && i+2 < len(name) && isHex(name[i+1]) && isHex(name[i+2])) {
+				r = '_'
+				needsStar = true
 			}
 			out.WriteByte(byte(r))
 			continue
 		}
 
-		hasNonASCII = true
+		needsStar = true
 		out.WriteByte('_')
 	}
 
-	return out.String(), hasNonASCII
+	return out.String(), needsStar
 }
 
 func appendRFC5987EncodedStringStdlib(out *strings.Builder, s string) {
@@ -289,5 +307,91 @@ func appendRFC5987EncodedByteStdlib(out *strings.Builder, b byte) {
 		out.WriteByte('%')
 		out.WriteByte(hexUpper[b>>4])
 		out.WriteByte(hexUpper[b&0x0f])
+	}
+}
+
+var benchmarkHeader string
+
+func performanceFilenames() []struct{ name, filename string } {
+	return []struct{ name, filename string }{
+		{"ASCII", "report-2026-final.txt"},
+		{"TrimmedASCII", "  report-2026-final.txt  "},
+		{"QuotedASCII", `report "final".txt`},
+		{"PathASCII", `reports\final/report.txt`},
+		{"PercentASCII", "report%20final.txt"},
+		{"Unicode", "Тест🔥final.pdf"},
+		{"Mixed", ` quarterly 你好 report "final" \ ревизия 🔥.xlsx `},
+		{"ASCII4K", strings.Repeat("report-", 585) + ".txt"},
+		{"Path4K", strings.Repeat("report-", 585) + "/final.txt"},
+		{"Unicode4K", strings.Repeat("報告🔥", 410) + ".txt"},
+		{"InvalidUTF8", strings.Repeat("\xff", 1024) + ".txt"},
+		{"Controls4K", strings.Repeat("\x00\r\n\t", 1024)},
+		{"Quotes4K", strings.Repeat(`"`, 4096)},
+		{"Spaces4K", "a" + strings.Repeat(" ", 4096) + "🔥.txt"},
+		{"UnicodeWhitespace4K", strings.Repeat("\u2002", 1365)},
+	}
+}
+
+func BenchmarkContentDispositionWorkload(b *testing.B) {
+	for _, input := range performanceFilenames() {
+		b.Run(input.name, func(b *testing.B) {
+			validatePerformanceFilename(b, input.filename)
+			b.ReportAllocs()
+			var header string
+			for b.Loop() {
+				header = dispo.ContentDisposition("attachment", input.filename)
+			}
+			benchmarkHeader = header
+		})
+	}
+}
+
+func BenchmarkContentDispositionParallel(b *testing.B) {
+	for _, input := range performanceFilenames()[:7] {
+		b.Run(input.name, func(b *testing.B) {
+			validatePerformanceFilename(b, input.filename)
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				var header string
+				for pb.Next() {
+					header = dispo.ContentDisposition("attachment", input.filename)
+				}
+				runtime.KeepAlive(header)
+			})
+		})
+	}
+}
+
+func validatePerformanceFilename(b *testing.B, name string) {
+	b.Helper()
+	_, want, _ := expectedFilenames(name)
+	header := dispo.ContentDisposition("attachment", name)
+	kind, params, err := mime.ParseMediaType(header)
+	if err != nil || kind != "attachment" || params["filename"] != want {
+		b.Fatalf("invalid benchmark result: %q (%v), want filename %q", header, err, want)
+	}
+}
+
+func BenchmarkNormalizeDispositionType(b *testing.B) {
+	for _, input := range []struct{ name, value string }{
+		{"attachment", "attachment"},
+		{"inline", "inline"},
+		{"INLINE", "INLINE"},
+		{"X-Download", "X-Download"},
+		{"invalid type", "invalid type"},
+		{"PaddedExtension", strings.Repeat(" ", 4096) + "x-download"},
+		{"PaddedUpperExtension", strings.Repeat(" ", 4096) + "X-Download"},
+		{"ShortPaddedExtension", "\tform-data "},
+		{"LongLowerExtension", "\t" + strings.Repeat("x", 4096)},
+	} {
+		b.Run(input.name, func(b *testing.B) {
+			b.ReportAllocs()
+			var kind string
+			for b.Loop() {
+				kind = dispo.NormalizeDispositionType(input.value)
+			}
+			benchmarkHeader = kind
+		})
 	}
 }
