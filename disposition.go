@@ -196,7 +196,12 @@ func contentDisposition(dispoType, name string) string {
 		if !hasFilenameStar {
 			asciiBuf = appendPendingASCIISpaces(asciiBuf, pendingSpaces)
 			if len(name)*3 > cap(encodedBuf) {
-				encodedBuf = make([]byte, 0, len(name)*3)
+				capacity := len(name) * 3
+				if r == utf8.RuneError && size == 1 {
+					capacity = encodedFilenameCapacity(name)
+				}
+
+				encodedBuf = make([]byte, 0, capacity)
 			}
 
 			encodedBuf = appendRFC5987EncodedFallback(encodedBuf, asciiBuf)
@@ -379,6 +384,23 @@ func appendRFC5987EncodedFallback(buf, fallback []byte) []byte {
 	}
 
 	return buf
+}
+
+// Invalid input bytes each become U+FFFD, whose percent encoding takes nine
+// bytes rather than the usual upper bound of three bytes per input byte.
+func encodedFilenameCapacity(name string) int {
+	capacity := len(name) * 3
+
+	for len(name) > 0 {
+		r, size := utf8.DecodeRuneInString(name)
+		if r == utf8.RuneError && size == 1 {
+			capacity += 6
+		}
+
+		name = name[size:]
+	}
+
+	return capacity
 }
 
 func appendRFC5987EncodedRune(encodedBuf []byte, r rune) []byte {

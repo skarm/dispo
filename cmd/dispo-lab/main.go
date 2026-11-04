@@ -22,6 +22,7 @@ type dispositionCase struct {
 	Expected    string
 	Header      string
 	ContentType string
+	body        []byte
 }
 
 type app struct {
@@ -105,6 +106,7 @@ func newApp(cases []dispositionCase) *app {
 
 	byID := make(map[string]dispositionCase, len(cases))
 	for _, c := range cases {
+		c.body = fmt.Appendf(nil, "case: %s\nexpected: %s\n\nContent-Disposition:\n%s\n", c.Name, c.Expected, c.Header)
 		byID[c.ID] = c
 	}
 
@@ -201,13 +203,7 @@ func (a *app) handleDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", c.Header)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 
-	_, _ = fmt.Fprintf(
-		w,
-		"case: %s\nexpected: %s\n\nContent-Disposition:\n%s\n",
-		c.Name,
-		c.Expected,
-		c.Header,
-	)
+	_, _ = w.Write(c.body)
 }
 
 const indexHTML = `<!doctype html>
@@ -470,8 +466,8 @@ const indexHTML = `<!doctype html>
 
   <script>
     document.querySelectorAll("[data-copy]").forEach((button) => {
+      const original = button.textContent;
       button.addEventListener("click", async () => {
-        const original = button.textContent;
         try {
           await navigator.clipboard.writeText(button.dataset.copy);
           button.textContent = "Copied";

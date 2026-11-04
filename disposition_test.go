@@ -686,3 +686,13 @@ func TestNormalizeDispositionType_TrimmedExtensions(t *testing.T) {
 		}
 	}
 }
+
+func TestContentDisposition_LargeInvalidUTF8(t *testing.T) {
+	for _, prefix := range []string{"", strings.Repeat("a", 4096), strings.Repeat("🔥", 1024)} {
+		for _, damaged := range []string{strings.Repeat("\xff", 1024), "\xff", strings.Repeat("\ufffd", 1024), "\xed\xa0\x80"} {
+			for _, name := range []string{prefix + damaged + ".txt", damaged + prefix + ".txt"} {
+				assertFilenameContract(t, name, dispo.Attachment(name))
+			}
+		}
+	}
+}

@@ -325,6 +325,8 @@ func performanceFilenames() []struct{ name, filename string } {
 		{"Path4K", strings.Repeat("report-", 585) + "/final.txt"},
 		{"Unicode4K", strings.Repeat("報告🔥", 410) + ".txt"},
 		{"InvalidUTF8", strings.Repeat("\xff", 1024) + ".txt"},
+		{"SparseInvalidUTF8", strings.Repeat("report-", 585) + "\xff.txt"},
+		{"ReplacementRune4K", strings.Repeat("\ufffd", 1365) + ".txt"},
 		{"Controls4K", strings.Repeat("\x00\r\n\t", 1024)},
 		{"Quotes4K", strings.Repeat(`"`, 4096)},
 		{"Spaces4K", "a" + strings.Repeat(" ", 4096) + "🔥.txt"},

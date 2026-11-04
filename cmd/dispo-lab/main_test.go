@@ -42,6 +42,10 @@ func TestIndexAndDownloads(t *testing.T) {
 			if !strings.Contains(response.Body.String(), c.Header) {
 				t.Fatal("download body missing the header being demonstrated")
 			}
+			wantBody := "case: " + c.Name + "\nexpected: " + c.Expected + "\n\nContent-Disposition:\n" + c.Header + "\n"
+			if response.Body.String() != wantBody {
+				t.Fatalf("download body = %q, want %q", response.Body.String(), wantBody)
+			}
 		})
 	}
 	missing := httptest.NewRecorder()
@@ -153,4 +157,26 @@ func BenchmarkHandlers(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestDownloadConcurrentRequests(t *testing.T) {
+	a := newApp(defaultCases())
+	var workers sync.WaitGroup
+	for _, c := range defaultCases() {
+		for range 4 {
+			workers.Go(func() {
+				for range 20 {
+					request := httptest.NewRequest(http.MethodGet, "/download/"+c.ID, nil)
+					request.SetPathValue("id", c.ID)
+					response := httptest.NewRecorder()
+					a.handleDownload(response, request)
+					want := "case: " + c.Name + "\nexpected: " + c.Expected + "\n\nContent-Disposition:\n" + c.Header + "\n"
+					if response.Code != http.StatusOK || response.Body.String() != want {
+						t.Error("concurrent download response changed")
+					}
+				}
+			})
+		}
+	}
+	workers.Wait()
 }

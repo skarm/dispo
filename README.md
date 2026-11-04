@@ -47,3 +47,11 @@ browser:
 go run ./cmd/dispo-lab -addr 127.0.0.1:8090
 go run ./cmd/dispo-lab -open=false
 ```
+
+## Checks
+
+```bash
+go test -race ./...
+go vet ./...
+go build ./...
+```
