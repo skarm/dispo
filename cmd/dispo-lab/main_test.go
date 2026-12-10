@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -53,6 +56,110 @@ func TestIndexAndDownloads(t *testing.T) {
 	if missing.Code != http.StatusNotFound || missing.Header().Get("Content-Disposition") != "" {
 		t.Fatalf("unexpected missing download response: %d %v", missing.Code, missing.Header())
 	}
+}
+
+func TestDemoServerReadDeadlines(t *testing.T) {
+	server := newDemoServer(newApp(defaultCases()))
+	if server.ReadTimeout <= 0 {
+		t.Error("the server must set a finite request read deadline")
+	}
+	if server.IdleTimeout <= 0 {
+		t.Error("the server must set a finite keep-alive idle deadline")
+	}
+}
+
+type testListener struct {
+	accept func() (net.Conn, error)
+}
+
+func (l testListener) Accept() (net.Conn, error) { return l.accept() }
+func (testListener) Close() error                { return nil }
+func (testListener) Addr() net.Addr              { return nil }
+
+func TestLimitedListenerConnectionLifecycle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		listener := limitConnections(testListener{accept: func() (net.Conn, error) {
+			conn, peer := net.Pipe()
+			peer.Close()
+			return conn, nil
+		}}, 1)
+		defer listener.Close()
+
+		type acceptResult struct {
+			conn net.Conn
+			err  error
+		}
+		accept := func() <-chan acceptResult {
+			result := make(chan acceptResult, 1)
+			go func() {
+				conn, err := listener.Accept()
+				result <- acceptResult{conn, err}
+			}()
+			return result
+		}
+
+		first, err := listener.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer first.Close()
+		pending := accept()
+		synctest.Wait()
+		if len(pending) != 0 {
+			t.Fatal("Accept completed while the only connection slot was occupied")
+		}
+		if err := first.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		synctest.Wait()
+		var second net.Conn
+		select {
+		case result := <-pending:
+			if result.err != nil {
+				t.Fatal(result.err)
+			}
+			second = result.conn
+		default:
+			t.Fatal("closing the first connection did not free its slot")
+		}
+		defer second.Close()
+
+		first.Close()
+		pending = accept()
+		synctest.Wait()
+		if len(pending) != 0 {
+			t.Fatal("closing the first connection twice freed an extra slot")
+		}
+		if err := listener.Close(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		select {
+		case result := <-pending:
+			if !errors.Is(result.err, net.ErrClosed) {
+				t.Fatalf("Accept error after listener close = %v, want net.ErrClosed", result.err)
+			}
+		default:
+			t.Fatal("closing the listener did not unblock Accept")
+		}
+	})
+}
+
+func TestLimitedListenerReleasesSlotOnAcceptError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		acceptErr := errors.New("test accept error")
+		listener := limitConnections(testListener{accept: func() (net.Conn, error) {
+			return nil, acceptErr
+		}}, 1)
+		defer listener.Close()
+
+		for range 2 {
+			if _, err := listener.Accept(); !errors.Is(err, acceptErr) {
+				t.Fatalf("Accept error = %v, want %v", err, acceptErr)
+			}
+		}
+	})
 }
 
 func TestIndexEscapesCaseData(t *testing.T) {

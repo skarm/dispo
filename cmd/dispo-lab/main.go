@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os/exec"
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/skarm/dispo"
@@ -32,21 +33,14 @@ type app struct {
 
 var pageTemplate = template.Must(template.New("index").Parse(indexHTML))
 
+const maxDemoConnections = 64
+
 func main() {
 	addr := flag.String("addr", "127.0.0.1:0", "HTTP listen address")
 	shouldOpen := flag.Bool("open", true, "open the demo page in the default browser")
 	flag.Parse()
 
-	a := newApp(defaultCases())
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /", a.handleIndex)
-	mux.HandleFunc("GET /download/{id}", a.handleDownload)
-
-	server := &http.Server{
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
+	server := newDemoServer(newApp(defaultCases()))
 
 	listener, err := net.Listen("tcp", *addr)
 	if err != nil {
@@ -62,9 +56,71 @@ func main() {
 		}
 	}
 
-	if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
+	if err := server.Serve(limitConnections(listener, maxDemoConnections)); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
+}
+
+func newDemoServer(a *app) *http.Server {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /", a.handleIndex)
+	mux.HandleFunc("GET /download/{id}", a.handleDownload)
+
+	return &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		IdleTimeout:       30 * time.Second,
+	}
+}
+
+type limitedListener struct {
+	net.Listener
+	slots     chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func limitConnections(listener net.Listener, limit int) net.Listener {
+	return &limitedListener{
+		Listener: listener,
+		slots:    make(chan struct{}, limit),
+		done:     make(chan struct{}),
+	}
+}
+
+func (l *limitedListener) Accept() (net.Conn, error) {
+	// Reserve a slot before accepting so waiting clients stay in the TCP backlog.
+	select {
+	case <-l.done:
+		return nil, net.ErrClosed
+	case l.slots <- struct{}{}:
+	}
+
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		<-l.slots
+		return nil, err
+	}
+
+	return &limitedConn{Conn: conn, slots: l.slots}, nil
+}
+
+func (l *limitedListener) Close() error {
+	l.closeOnce.Do(func() { close(l.done) })
+	return l.Listener.Close()
+}
+
+type limitedConn struct {
+	net.Conn
+	slots       chan struct{}
+	releaseOnce sync.Once
+}
+
+func (c *limitedConn) Close() error {
+	err := c.Conn.Close()
+	c.releaseOnce.Do(func() { <-c.slots })
+	return err
 }
 
 func openBrowser(url string) error {
