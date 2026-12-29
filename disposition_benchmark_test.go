@@ -330,6 +330,14 @@ func performanceFilenames() []struct{ name, filename string } {
 		{"Controls4K", strings.Repeat("\x00\r\n\t", 1024)},
 		{"Quotes4K", strings.Repeat(`"`, 4096)},
 		{"Spaces4K", "a" + strings.Repeat(" ", 4096) + "🔥.txt"},
+		{"InvalidAfterQuote", `"` + strings.Repeat("\xff", 1024) + ".txt"},
+		{"Percent4K", strings.Repeat("%41", 1365)},
+		{"MixedWhitespace", "Отчёт\u2002за\u00a0май.pdf"},
+		{"InternalSpaces4K", "a" + strings.Repeat("a\u2002", 1024) + "🔥"},
+		{"InternalNBSP4K", "a" + strings.Repeat("a\u00a0", 1365) + "🔥"},
+		{"InternalControls4K", "a" + strings.Repeat("a\u0085", 1365) + "🔥"},
+		{"DenseSpaces4K", "a" + strings.Repeat("\u2002", 1365) + "🔥"},
+		{"MixedUnicode4K", "a" + strings.Repeat("Тест🔥final.pdf", 215) + "🔥"},
 		{"UnicodeWhitespace4K", strings.Repeat("\u2002", 1365)},
 	}
 }
@@ -367,12 +375,11 @@ func BenchmarkContentDispositionParallel(b *testing.B) {
 
 func validatePerformanceFilename(b *testing.B, name string) {
 	b.Helper()
-	_, want, _ := expectedFilenames(name)
 	header := dispo.ContentDisposition("attachment", name)
-	kind, params, err := mime.ParseMediaType(header)
-	if err != nil || kind != "attachment" || params["filename"] != want {
-		b.Fatalf("invalid benchmark result: %q (%v), want filename %q", header, err, want)
+	if header != "attachment" && !strings.HasPrefix(header, "attachment; ") {
+		b.Fatalf("unexpected disposition: %q", header)
 	}
+	assertFilenameContract(b, name, header)
 }
 
 func BenchmarkNormalizeDispositionType(b *testing.B) {

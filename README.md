@@ -8,19 +8,26 @@ The package correctly handles:
 - UTF-8 `filename*` encoding according to RFC 8187 / RFC 6266
 
 Behavior notes:
-- leading and trailing whitespace is trimmed from filenames
+- controls (including tabs and U+0085) are removed before trimming filename whitespace
+- an empty sanitized name produces only the disposition type
 - internal ASCII and Unicode whitespace is normalized to ASCII spaces
 - ASCII `filename` preserves most printable ASCII characters as-is, except for
   RFC-sensitive fallback rewrites of `"`, `/`, `\`, and `%HH` sequences
 - double quotes become `_` in `filename` and `%22` in `filename*`
 - non-ASCII runes become `_` in `filename`, while `filename*` carries the exact
   sanitized filename in UTF-8, with `/` and `\` rewritten to `_`
-- invalid UTF-8 byte sequences become `_` in `filename` and U+FFFD in `filename*`
+- each invalid UTF-8 byte becomes `_` in `filename` and U+FFFD in `filename*`
 - `filename*` is also emitted when the ASCII fallback had to be rewritten
-- disposition types are trimmed; `inline` and `attachment` are normalized to
-  lowercase, and other valid HTTP tokens are passed through in lowercase
+- disposition types are stripped of surrounding spaces, tabs, CR and LF
+  and lowercased. Empty or invalid HTTP tokens default to `attachment`
+
+The result is an HTTP response header value. Applications saving files
+must apply their own filesystem naming rules.
 
 ## API
+
+* `NormalizeDispositionType(dispositionType string) string`
+  Returns the normalized type used by `ContentDisposition`.
 
 * `ContentDisposition(dispositionType, name string) string`
   Generates a Content-Disposition header with a normalized disposition type and filename.

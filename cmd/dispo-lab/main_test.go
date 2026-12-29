@@ -2,7 +2,9 @@ package main
 
 import (
 	"errors"
+	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,9 +19,9 @@ import (
 
 func TestIndexAndDownloads(t *testing.T) {
 	cases := defaultCases()
-	a := newApp(cases)
+	handler := newDemoServer(newApp(cases)).Handler
 	index := httptest.NewRecorder()
-	a.handleIndex(index, httptest.NewRequest(http.MethodGet, "/", nil))
+	handler.ServeHTTP(index, httptest.NewRequest(http.MethodGet, "/", nil))
 	if index.Code != http.StatusOK || index.Header().Get("Content-Type") != "text/html; charset=utf-8" {
 		t.Fatalf("unexpected index response: %d %v", index.Code, index.Header())
 	}
@@ -29,9 +31,8 @@ func TestIndexAndDownloads(t *testing.T) {
 				t.Fatalf("index missing download link for %q", c.ID)
 			}
 			request := httptest.NewRequest(http.MethodGet, "/download/"+c.ID, nil)
-			request.SetPathValue("id", c.ID)
 			response := httptest.NewRecorder()
-			a.handleDownload(response, request)
+			handler.ServeHTTP(response, request)
 			if response.Code != http.StatusOK {
 				t.Fatalf("download status: %d", response.Code)
 			}
@@ -51,15 +52,128 @@ func TestIndexAndDownloads(t *testing.T) {
 			}
 		})
 	}
-	missing := httptest.NewRecorder()
-	a.handleDownload(missing, httptest.NewRequest(http.MethodGet, "/download/missing", nil))
-	if missing.Code != http.StatusNotFound || missing.Header().Get("Content-Disposition") != "" {
-		t.Fatalf("unexpected missing download response: %d %v", missing.Code, missing.Header())
+}
+
+func TestDemoURL(t *testing.T) {
+	for _, tc := range []struct {
+		ip         net.IP
+		zone, want string
+	}{
+		{net.IPv4zero, "", "http://127.0.0.1:8080"},
+		{net.IPv6unspecified, "", "http://[::1]:8080"},
+		{net.ParseIP("192.0.2.1"), "", "http://192.0.2.1:8080"},
+		{net.ParseIP("fe80::1"), "en0", "http://[fe80::1%25en0]:8080"},
+	} {
+		addr := &net.TCPAddr{IP: tc.ip, Zone: tc.zone, Port: 8080}
+		before := addr.String()
+		if got := demoURL(addr); got != tc.want || addr.String() != before {
+			t.Errorf("demoURL(%s) = %q, want %q, address after call %s", before, got, tc.want, addr)
+		}
 	}
 }
 
-func TestDemoServerReadDeadlines(t *testing.T) {
+func TestDemoRoutes(t *testing.T) {
+	handler := newDemoServer(newApp(defaultCases())).Handler
+	for _, path := range []string{"/missing", "/download/", "/download/missing", "/download/dispo-emoji/extra"} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		if response.Code != http.StatusNotFound || response.Header().Get("Content-Disposition") != "" {
+			t.Errorf("GET %s: got %d %v, want 404 without a download", path, response.Code, response.Header())
+		}
+	}
+	for _, path := range []string{"/", "/download/dispo-emoji"} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, path, nil))
+		if response.Code != http.StatusMethodNotAllowed || response.Header().Get("Allow") != "GET, HEAD" {
+			t.Errorf("POST %s: got %d %v, want 405 allowing GET and HEAD", path, response.Code, response.Header())
+		}
+	}
+}
+
+func closeForTest(t *testing.T, c io.Closer) {
+	t.Helper()
+	if err := c.Close(); err != nil {
+		t.Errorf("close: %v", err)
+	}
+}
+
+func TestDownloadHTTP(t *testing.T) {
+	cases := defaultCases()
+	server := httptest.NewServer(newDemoServer(newApp(cases)).Handler)
+	defer server.Close()
+	client := server.Client()
+	client.Timeout = 5 * time.Second
+	for _, c := range cases {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			t.Run(c.ID+"/"+method, func(t *testing.T) {
+				req, err := http.NewRequest(method, server.URL+"/download/"+c.ID, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				res, err := client.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer closeForTest(t, res.Body)
+				body, err := io.ReadAll(res.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				header := res.Header.Get("Content-Disposition")
+				if values := res.Header.Values("Content-Disposition"); len(values) != 1 || header != c.Header {
+					t.Fatalf("Content-Disposition = %q, want exactly one %q", values, c.Header)
+				}
+				if res.StatusCode != http.StatusOK || (method == http.MethodHead) != (len(body) == 0) {
+					t.Fatalf("status %d, header %q, body length %d", res.StatusCode, header, len(body))
+				}
+				if c.Kind == "valid" || c.Kind == "fallback" {
+					wantType := "attachment"
+					if c.ID == "dispo-inline" {
+						wantType = "inline"
+					}
+					kind, params, err := mime.ParseMediaType(header)
+					if kind != wantType {
+						t.Errorf("disposition = %q, want %q", kind, wantType)
+					}
+					if err != nil || params["filename"] != c.Expected {
+						t.Errorf("parsed %v, %v, want filename %q", params, err, c.Expected)
+					}
+				}
+			})
+		}
+	}
+}
+
+type failedResponse struct {
+	*httptest.ResponseRecorder
+	writes int
+}
+
+func (w *failedResponse) Write([]byte) (int, error) {
+	w.writes++
+	return 0, io.ErrClosedPipe
+}
+
+func TestResponseWriteFailure(t *testing.T) {
+	handler := newDemoServer(newApp(defaultCases())).Handler
+	previous := log.Writer()
+	defer log.SetOutput(previous)
+	for _, path := range []string{"/", "/download/dispo-emoji"} {
+		var output strings.Builder
+		log.SetOutput(&output)
+		w := &failedResponse{ResponseRecorder: httptest.NewRecorder()}
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.writes != 1 || strings.Count(output.String(), io.ErrClosedPipe.Error()) != 1 {
+			t.Errorf("%s: writes %d, log %q", path, w.writes, output.String())
+		}
+	}
+}
+
+func TestDemoServerDeadlines(t *testing.T) {
 	server := newDemoServer(newApp(defaultCases()))
+	if server.ReadHeaderTimeout <= 0 || server.WriteTimeout <= 0 {
+		t.Error("expected finite header read and response write deadlines")
+	}
 	if server.ReadTimeout <= 0 {
 		t.Error("the server must set a finite request read deadline")
 	}
@@ -80,10 +194,10 @@ func TestLimitedListenerConnectionLifecycle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		listener := limitConnections(testListener{accept: func() (net.Conn, error) {
 			conn, peer := net.Pipe()
-			peer.Close()
+			closeForTest(t, peer)
 			return conn, nil
 		}}, 1)
-		defer listener.Close()
+		defer closeForTest(t, listener)
 
 		type acceptResult struct {
 			conn net.Conn
@@ -102,7 +216,7 @@ func TestLimitedListenerConnectionLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer first.Close()
+		defer closeForTest(t, first)
 		pending := accept()
 		synctest.Wait()
 		if len(pending) != 0 {
@@ -123,9 +237,9 @@ func TestLimitedListenerConnectionLifecycle(t *testing.T) {
 		default:
 			t.Fatal("closing the first connection did not free its slot")
 		}
-		defer second.Close()
+		defer closeForTest(t, second)
 
-		first.Close()
+		closeForTest(t, first)
 		pending = accept()
 		synctest.Wait()
 		if len(pending) != 0 {
@@ -152,7 +266,7 @@ func TestLimitedListenerReleasesSlotOnAcceptError(t *testing.T) {
 		listener := limitConnections(testListener{accept: func() (net.Conn, error) {
 			return nil, acceptErr
 		}}, 1)
-		defer listener.Close()
+		defer closeForTest(t, listener)
 
 		for range 2 {
 			if _, err := listener.Accept(); !errors.Is(err, acceptErr) {

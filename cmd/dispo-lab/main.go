@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os/exec"
 	"runtime"
 	"sync"
@@ -47,11 +48,11 @@ func main() {
 		log.Fatal(err)
 	}
 
-	url := "http://" + listener.Addr().String()
-	log.Printf("Content-Disposition demo: %s", url)
+	pageURL := demoURL(listener.Addr())
+	log.Printf("Content-Disposition demo: %s", pageURL)
 
 	if *shouldOpen {
-		if err := openBrowser(url); err != nil {
+		if err := openBrowser(pageURL); err != nil {
 			log.Printf("open browser: %v", err)
 		}
 	}
@@ -61,15 +62,30 @@ func main() {
 	}
 }
 
+func demoURL(addr net.Addr) string {
+	// Wildcards select listening interfaces. Give the local browser a destination.
+	if tcp, ok := addr.(*net.TCPAddr); ok && tcp.IP.IsUnspecified() {
+		ip := net.IPv6loopback
+		if tcp.IP.To4() != nil {
+			ip = net.IPv4(127, 0, 0, 1)
+		}
+
+		addr = &net.TCPAddr{IP: ip, Port: tcp.Port}
+	}
+
+	return (&url.URL{Scheme: "http", Host: addr.String()}).String()
+}
+
 func newDemoServer(a *app) *http.Server {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /", a.handleIndex)
+	mux.HandleFunc("GET /{$}", a.handleIndex)
 	mux.HandleFunc("GET /download/{id}", a.handleDownload)
 
 	return &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       30 * time.Second,
 	}
 }
@@ -259,7 +275,9 @@ func (a *app) handleDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", c.Header)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 
-	_, _ = w.Write(c.body)
+	if _, err := w.Write(c.body); err != nil {
+		log.Printf("write download: %v", err)
+	}
 }
 
 const indexHTML = `<!doctype html>

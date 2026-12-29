@@ -187,28 +187,14 @@ func TestContentDisposition_Wrappers(t *testing.T) {
 	}
 }
 
-func TestContentDisposition_NonASCIICtrl(t *testing.T) {
-	runes := []rune{'\u0085', '\u2028', '\u2029'}
-
-	for _, r := range runes {
-		in := "ab" + string(r) + "cd.txt"
-
-		got := dispo.Attachment(in)
-		if got == "" {
-			t.Fatal("empty output")
-		}
-
-		_, filename, filenameStar, hasStar := parseContentDisposition(t, got)
-
-		if !hasQuotedStringSafety(filename) {
-			t.Fatalf("unsafe chars in filename: %q", filename)
-		}
-
-		if hasStar {
-			t.Fatalf("unexpected filename*: %q", got)
-		}
-		if filenameStar != "" {
-			t.Fatalf("unexpected filename*: %q", filenameStar)
+func TestContentDisposition_ControlsAndSeparators(t *testing.T) {
+	for r, want := range map[rune]string{
+		'\t': "abcd.txt", '\u0085': "abcd.txt",
+		'\u2028': "ab cd.txt", '\u2029': "ab cd.txt",
+	} {
+		got := dispo.Attachment("ab" + string(r) + "cd.txt")
+		if got != `attachment; filename="`+want+`"` {
+			t.Errorf("separator %U: got %q, want filename %q", r, got, want)
 		}
 	}
 }
@@ -306,6 +292,9 @@ func FuzzContentDisposition(f *testing.F) {
 		{dt: "inline", name: string([]byte{0xff, 0xfe, 0xfd})},
 		{dt: " \tinline\n", name: `a/b\c"d`},
 		{dt: "", name: ""},
+		{dt: "X *", name: "test"},
+		{dt: "\rX*\t", name: "test"},
+		{dt: "\vinline\f", name: "test"},
 		{dt: "attachment", name: "a /b.txt"},
 		{dt: "inline", name: "a\u00a0🔥.txt"},
 		{dt: "X-Download", name: "a\u0085/b.txt"},
@@ -333,8 +322,12 @@ func FuzzContentDisposition(f *testing.F) {
 
 		disp, filename, filenameStar, hasFilenameStar := parseContentDisposition(t, out1)
 
-		if !isHTTPDispositionToken(disp) {
-			t.Fatalf("unexpected disposition: %q", disp)
+		want := strings.Trim(dispositionType, " \t\r\n")
+		if !isHTTPDispositionToken(want) {
+			want = "attachment"
+		}
+		if disp != strings.ToLower(want) || dispo.NormalizeDispositionType(dispositionType) != disp {
+			t.Fatalf("type %q: got %q, want %q", dispositionType, disp, strings.ToLower(want))
 		}
 
 		assertCommonOutputInvariants(t, out1, disp, filename, filenameStar, hasFilenameStar)
@@ -551,7 +544,7 @@ func expectedFilenames(name string) (fallback, preferred string, hasStar bool) {
 	return
 }
 
-func assertFilenameContract(t *testing.T, name, out string) {
+func assertFilenameContract(t testing.TB, name, out string) {
 	t.Helper()
 	fallback, preferred, wantStar := expectedFilenames(name)
 	_, params, err := mime.ParseMediaType(out)
@@ -639,14 +632,29 @@ func TestContentDisposition_ByteAndBufferBoundaries(t *testing.T) {
 		name := "a" + string([]byte{byte(b)}) + "%\x0041🔥.txt"
 		assertFilenameContract(t, name, dispo.Attachment(name))
 	}
-	for _, size := range []int{127, 128, 129, 255, 256, 257, 511, 512, 513, 4096} {
+	for _, size := range []int{84, 85, 86, 127, 128, 129, 253, 254, 255, 256, 257, 511, 512, 513, 4096} {
 		for _, chunk := range []string{"a", `"`, "\u00a0", "🔥"} {
 			name := strings.Repeat(chunk, size) + " /%\u008541🔥.txt"
 			assertFilenameContract(t, name, dispo.Attachment(name))
 		}
 		prefix := strings.Repeat("a", size)
-		for _, name := range []string{prefix + `"tail.txt`, `"` + prefix + ".txt"} {
+		for _, name := range []string{prefix + "🔥\u2002\xff\ufffd/\u0085%\x0041", prefix + `"tail.txt`, `"` + prefix + ".txt"} {
 			assertFilenameContract(t, name, dispo.Attachment(name))
+		}
+	}
+}
+
+func TestContentDisposition_InternalPadding(t *testing.T) {
+	for _, middle := range []string{
+		strings.Repeat("\u2002", 1365), strings.Repeat("a\u00a0", 1365),
+		strings.Repeat("a\u0085", 1365), strings.Repeat("\u00a0\u2002\u202f", 256),
+		"\xc2\x00\xa0\ufffd\xff", "%\u008541", "%4\x001",
+	} {
+		for _, prefix := range []string{"a", "⚡%20/", strings.Repeat("a", 247), strings.Repeat("x", 257)} {
+			for _, suffix := range []string{"z", "🔥.txt"} {
+				name := prefix + middle + suffix
+				assertFilenameContract(t, name, dispo.Attachment(name))
+			}
 		}
 	}
 }
